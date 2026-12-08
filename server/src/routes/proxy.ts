@@ -347,17 +347,16 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
 proxyRouter.get('/models', (req: Request, res: Response) => {
   if (!requireInferenceAuth(req, res)) return;
 
-  // By default we return the WHOLE catalog (one row per model id), each tagged
-  // with whether it is currently usable, so a client can see everything and know
-  // what's connected vs. disabled/keyless (#242). `?available=true` (aliases
-  // `?connected=true`, `?ready=true`) narrows the list to only models that can
-  // serve a request right now — the previous default behavior. The `ready`
-  // alias is the machine-readable filter a meta-gateway uses (#433) to ask
-  // "which models can this instance actually serve now". `available` is computed as
-  // "enabled AND an enabled key can serve it"; dedup prefers an available
-  // instance of a model id over a disabled/keyless one.
+  // SELF-FORK CHANGE (xuan-shu): by default we return ONLY models this
+  // instance can actually serve (enabled AND an enabled key can serve it),
+  // so any client that calls /v1/models without parameters sees only our
+  // own configured models. Pass `?available=0` (aliases `?connected=0`,
+  // `?ready=0`) to see the whole catalog instead. This inverts upstream
+  // PR #289 (2026-06-11), which made the whole catalog the default.
+  // Upstream default: `?available=true` narrows to only usable models.
+  // Here the default IS only usable models; `?available=0` opts out.
   const q = String(req.query.available ?? req.query.connected ?? req.query.ready ?? '').toLowerCase();
-  const onlyAvailable = q === '1' || q === 'true' || q === 'yes';
+  const onlyAvailable = !(q === '0' || q === 'false' || q === 'no');
   const esValues: Record<string, NormalizedModel['executionStatus']> = {
     ready: 'ready', needskey: 'needsKey', exhausted: 'exhausted',
   };
@@ -422,9 +421,30 @@ proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response) 
 // The `?available=` / `?execution_status=` filters narrow only the catalog
 // rows — `auto`, `fusion` and the named chains are router entries, not models
 // with keys of their own.
+//
+// XUAN-SHU v2 (2026-12-08): Whitelist — only 26 models verified stable
+// (free-verify-v2.json, 2026-12-07, 3/3 calls OK) are served. The other
+// 265 models (5 broken + 258 pending rate-limited + 2 unstable) are hidden
+// at the source, so any client calling /v1/models gets only usable models.
+// No client-side filtering needed. To add a model, verify it 3/3 first,
+// then add its id here and rebuild.
+const STABLE_WHITELIST = new Set([
+  'auto', 'claude-haiku-4-5', 'claude-opus-4-5', 'claude-sonnet-4-5',
+  'deepseek-v4-flash', 'fusion', 'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview',
+  'gemini-3.5-flash-lite', 'gemini-flash-lite', 'gemma-4-31b-it',
+  'glm-5.3-flash', 'hy4-flash', 'inkling-2-mini', 'k-exaonev2.5',
+  'mimo-v2.6-flash', 'minicpm-v-4.7-1b', 'minicpm5-2b',
+  'nemotron-3-nano-30b-reasoning', 'nemotron-3.5-lightning',
+  'nvidianemotron-3.5-super-vl-120b-a12b', 'qwen3.8-27b',
+  'qwen3.8-flash-next', 'qwen4-35b-a3b', 'sensenova-6.8-flash-lite',
+]);
+
 function buildCatalogEntries(filters: { onlyAvailable?: boolean; executionStatus?: NormalizedModel['executionStatus'] } = {}): Array<Record<string, unknown>> {
   const { models: allListed, autoContextWindow } = buildModelListing();
-  const listed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
+  const availableListed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
+  // XUAN-SHU v2: whitelist filter — only stable models are served.
+  const listed = availableListed.filter(m => STABLE_WHITELIST.has(m.id));
 
   // Named fallback chains (#960/#895): every user-defined profile is exposed
   // as an `auto:<name>` model so a client can pick a specific fallback chain
