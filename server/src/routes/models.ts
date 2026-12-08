@@ -26,22 +26,6 @@ import { recordRequest, recordTokens } from '../services/ratelimit.js';
 import { recordMonthlyUsage } from '../services/key-budget.js';
 import { contentToString } from '../lib/content.js';
 
-// xuan-shu v3: UI model list uses the same stable whitelist as /v1/models,
-// so the dashboard and the API show the same models. Only models verified
-// 3/3 stable on 2026-12-07 are listed. k-exaonev2.5 is in the list but may
-// be hidden by availability filtering when its key is down.
-const STABLE_WHITELIST = new Set([
-  'auto', 'claude-haiku-4-5', 'claude-opus-4-5', 'claude-sonnet-4-5',
-  'deepseek-v4-flash', 'fusion', 'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview',
-  'gemini-3.5-flash-lite', 'gemini-flash-lite', 'gemma-4-31b-it',
-  'glm-5.3-flash', 'hy4-flash', 'inkling-2-mini', 'k-exaonev2.5',
-  'mimo-v2.6-flash', 'minicpm-v-4.7-1b', 'minicpm5-2b',
-  'nemotron-3-nano-30b-reasoning', 'nemotron-3.5-lightning',
-  'nvidianemotron-3.5-super-vl-120b-a12b', 'qwen3.8-27b',
-  'qwen3.8-flash-next', 'qwen4-35b-a3b', 'sensenova-6.8-flash-lite',
-]);
-
 export const modelsRouter = Router();
 
 // Throttle map for model test endpoint: modelDbId -> lastTestTimestamp
@@ -560,7 +544,5 @@ modelsRouter.get('/', (_req: Request, res: Response) => {
     keyCount: keyCountMap.get(m.platform) ?? 0,
   }));
 
-  // xuan-shu v3: filter UI list to stable whitelist only
-  const filtered = result.filter(m => STABLE_WHITELIST.has(m.modelId));
-  res.json(filtered);
+  res.json(result);
 });
