@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { readFileSync, existsSync } from 'node:fs';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
@@ -421,30 +422,31 @@ proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response) 
 // The `?available=` / `?execution_status=` filters narrow only the catalog
 // rows — `auto`, `fusion` and the named chains are router entries, not models
 // with keys of their own.
-//
-// XUAN-SHU v2 (2026-12-08): Whitelist — only 26 models verified stable
-// (free-verify-v2.json, 2026-12-07, 3/3 calls OK) are served. The other
-// 265 models (5 broken + 258 pending rate-limited + 2 unstable) are hidden
-// at the source, so any client calling /v1/models gets only usable models.
-// No client-side filtering needed. To add a model, verify it 3/3 first,
-// then add its id here and rebuild.
-const STABLE_WHITELIST = new Set([
-  'auto', 'claude-haiku-4-5', 'claude-opus-4-5', 'claude-sonnet-4-5',
-  'deepseek-v4-flash', 'fusion', 'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview',
-  'gemini-3.5-flash-lite', 'gemini-flash-lite', 'gemma-4-31b-it',
-  'glm-5.3-flash', 'hy4-flash', 'inkling-2-mini', 'k-exaonev2.5',
-  'mimo-v2.6-flash', 'minicpm-v-4.7-1b', 'minicpm5-2b',
-  'nemotron-3-nano-30b-reasoning', 'nemotron-3.5-lightning',
-  'nvidianemotron-3.5-super-vl-120b-a12b', 'qwen3.8-27b',
-  'qwen3.8-flash-next', 'qwen4-35b-a3b', 'sensenova-6.8-flash-lite',
-]);
+// XUAN-SHU v4 (2026-12-08): Fully dynamic whitelist — the gateway reads
+// the stable model list from a file that a cron job updates by testing.
+// No hardcoded list, no rebuild needed when models change.
+// File: /app/server/data/stable-models.json
+// Format: {"updated_at": "...", "models": ["auto", ...]}
+// If the file is missing or unreadable, fall back to serving available models
+// (fail-open, so a bad cron run doesn't take the gateway down).
+function loadStableWhitelist(): Set<string> | null {
+  try {
+    const path = '/app/server/data/stable-models.json';
+    if (!existsSync(path)) return null;
+    const data = JSON.parse(readFileSync(path, 'utf-8'));
+    if (!Array.isArray(data.models)) return null;
+    return new Set(data.models as string[]);
+  } catch {
+    return null;
+  }
+}
 
 function buildCatalogEntries(filters: { onlyAvailable?: boolean; executionStatus?: NormalizedModel['executionStatus'] } = {}): Array<Record<string, unknown>> {
   const { models: allListed, autoContextWindow } = buildModelListing();
   const availableListed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
   // XUAN-SHU v2: whitelist filter — only stable models are served.
-  const listed = availableListed.filter(m => STABLE_WHITELIST.has(m.id));
+  const whitelist = loadStableWhitelist();
+  const listed = whitelist ? availableListed.filter(m => whitelist.has(m.id)) : availableListed;
 
   // Named fallback chains (#960/#895): every user-defined profile is exposed
   // as an `auto:<name>` model so a client can pick a specific fallback chain
