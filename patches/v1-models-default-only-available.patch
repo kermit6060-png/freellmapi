@@ -1,8 +1,15 @@
 diff --git a/server/src/routes/proxy.ts b/server/src/routes/proxy.ts
-index 8c93974..70fa254 100644
+index 59d2c4b..c98e844 100644
 --- a/server/src/routes/proxy.ts
 +++ b/server/src/routes/proxy.ts
-@@ -337,17 +337,16 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
+@@ -1,5 +1,6 @@
+ import { listSpecialists, serveSpecialist } from '../services/specialist-text.js';
+ import crypto from 'crypto';
++import { readFileSync, existsSync } from 'node:fs';
+ import { Router } from 'express';
+ import type { Request, Response } from 'express';
+ import { z } from 'zod';
+@@ -355,17 +356,16 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
  proxyRouter.get('/models', (req: Request, res: Response) => {
    if (!requireInferenceAuth(req, res)) return;
  
@@ -29,3 +36,36 @@ index 8c93974..70fa254 100644
    const esValues: Record<string, NormalizedModel['executionStatus']> = {
      ready: 'ready', needskey: 'needsKey', exhausted: 'exhausted',
    };
+@@ -440,13 +440,31 @@ proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response)
+ // chain has such a model. The Claude-family aliases keep their usual rule
+ // (listed while any model has a key): Claude Desktop's gateway test and
+ // model discovery read this list and must not lose them to a cooldown.
++function loadStableWhitelist(): Set<string> | null {
++  try {
++    const path = '/app/server/data/stable-models.json';
++    if (!existsSync(path)) return null;
++    const data = JSON.parse(readFileSync(path, 'utf-8'));
++    if (!Array.isArray(data.models) || data.models.length === 0) return null;
++    return new Set(data.models as string[]);
++  } catch {
++    return null;
++  }
++}
++
+ function buildCatalogEntries(filters: {
+   onlyAvailable?: boolean;
+   executionStatus?: NormalizedModel['executionStatus'];
+   readyOnly?: boolean;
+ } = {}): Array<Record<string, unknown>> {
+   const { models: allListed, autoContextWindow } = buildModelListing();
+-  const listed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
++  const availableListed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
++  // XUAN-SHU v4: dynamic whitelist — only models verified stable by the
++  // cron tester (file /app/server/data/stable-models.json, format
++  // {"updated_at": "...", "models": ["auto", ...]}) are served.
++  // Missing/unreadable file = fail-open to available models.
++  const whitelist = loadStableWhitelist();
++  const listed = whitelist ? availableListed.filter(m => whitelist.has(m.id)) : availableListed;
+   const readyNow = filters.readyOnly ? readyNowFilter() : null;
+ 
+   // Named fallback chains (#960/#895): every user-defined profile is exposed
