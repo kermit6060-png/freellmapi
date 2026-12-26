@@ -1,18 +1,22 @@
-# FreeLLMAPI self-fork — auto-sync upstream, keep /v1/models ours only
+# FreeLLMAPI self-fork — auto-sync upstream + apply ALL our patches
 #
-# Runs daily. If upstream tashfeenahmed/freellmapi has a newer release tag,
-# this workflow syncs the code, applies our patch (only /v1/models default),
-# builds the Docker image, and pushes it to ghcr.io.
+# 每天跑一次（另：patches/ 或本工作流在 main 上有改动时立即跑，也可手动跑）。
+# 构建身份 = 上游 release tag + 补丁集指纹（patches/*.patch 的文件名与内容整体 sha256 前 12 位）。
+# 两者任一变化 → 新的不可变镜像标签 → 重建；都没变 → 跳过（只校正浮动标签）。
 #
-# The image is tagged:
-#   ghcr.io/<owner>/freellmapi:<upstream-version>-xuan-shu
-# e.g. ghcr.io/kermit6060/freellmapi:v0.16.35-xuan-shu
+# 镜像标签（全部对应“上游 tag + 全部补丁”构建出的同一镜像）：
+#   ghcr.io/<owner>/freellmapi:<upstream-tag>-xuan-shu-<pset>   不可变；“已建过”的唯一标记，最后推
+#   ghcr.io/<owner>/freellmapi:<upstream-tag>-xuan-shu          浮动（兼容旧引用）
+#   ghcr.io/<owner>/freellmapi:latest-xuan-shu                   浮动（VM206 update-freellmapi.sh 默认拉它，
+#                                                                 再把拉到的 digest 写进 compose）
+# 不再打/推 git tag：旧版 git 标签打在未打补丁的上游提交上，不代表镜像内容，推送还会红、
+# 次日查不到 git 标签又重建，循环报红。现在“是否已建过”只看 ghcr 上不可变标签是否存在。
 #
-# VM206 pulls the new image with scripts/update-freellmapi.sh.
+# 失败语义：取 tag / 查镜像 / 打补丁 / 校验 / 构建 / 冒烟 / 推送任一步失败 → run 红。
+# 推送中途失败时不可变标签尚未写入 → 次日同条件会重建重推（不会静默跳过，也不会天天红：
+# 一旦推成功，次日即跳过）。补丁打不上时 ghcr 不变，VM206 继续跑旧镜像。
 #
-# If the patch fails to apply (upstream changed the code around it), the
-# workflow FAILS loudly instead of shipping a broken build. Fix the patch
-# in patches/v1-models-default-only-available.patch and re-run.
+# 逻辑在 .github/scripts/xuanshu-sync.sh（可本地测试）；补丁规则见 patches/README（retired/ 不参与）。
 
 name: sync-upstream-build
 
@@ -20,10 +24,20 @@ on:
   schedule:
     - cron: '0 2 * * *'  # daily 02:00 UTC = 10:00 CST
   workflow_dispatch:     # manual run from Actions tab
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/sync-upstream-build.yml'
+      - '.github/scripts/xuanshu-sync.sh'
 
 permissions:
-  contents: write
+  contents: read     # 不再推 git tag / 不改 fork 主干
   packages: write
+
+concurrency:
+  group: sync-upstream-build
+  cancel-in-progress: false
 
 jobs:
   sync-build:
@@ -34,75 +48,93 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Image name (lowercase owner)
+        id: img
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/$OWNER/freellmapi" >> "$GITHUB_OUTPUT"
+
       - name: Get latest upstream release tag
         id: upstream
-        run: |
-          TAG=$(curl -s https://api.github.com/repos/tashfeenahmed/freellmapi/releases/latest | python3 -c "import sys,json;print(json.load(sys.stdin)['tag_name'])")
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Upstream latest: $TAG"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/xuanshu-sync.sh upstream-tag
 
-      - name: Check if already built
-        id: check
-        run: |
-          if git tag -l | grep -qx "${{ steps.upstream.outputs.tag }}-xuan-shu"; then
-            echo "already=true" >> "$GITHUB_OUTPUT"
-            echo "Already built ${{ steps.upstream.outputs.tag }}-xuan-shu, skipping."
-          else
-            echo "already=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Sync upstream code
-        if: steps.check.outputs.already == 'false'
-        run: |
-          FORK_MAIN=$(git rev-parse HEAD)
-          git remote add upstream https://github.com/tashfeenahmed/freellmapi.git || true
-          git fetch upstream --tags
-          git checkout -B main "${{ steps.upstream.outputs.tag }}"
-          # Restore our own files (patch + workflow) from the fork's previous main
-          git checkout "$FORK_MAIN" -- patches .github
-          git status --short
-
-      - name: Apply our patch
-        if: steps.check.outputs.already == 'false'
-        run: |
-          git apply --check patches/v1-models-default-only-available.patch
-          git apply patches/v1-models-default-only-available.patch
-          git diff --stat
-          echo "Patch applied."
-
-      - name: Verify patch behaviour (unit check)
-        if: steps.check.outputs.already == 'false'
-        run: |
-          grep -n "onlyAvailable = !(q ===" server/src/routes/proxy.ts
-          grep -n "SELF-FORK CHANGE" server/src/routes/proxy.ts
-
-      - name: Set up Docker Buildx
-        if: steps.check.outputs.already == 'false'
-        uses: docker/setup-buildx-action@v3
+      - name: Compute patch-set fingerprint
+        id: pset
+        run: bash .github/scripts/xuanshu-sync.sh pset
 
       - name: Log in to ghcr.io
-        if: steps.check.outputs.already == 'false'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Check if already built (immutable image tag on ghcr, not git tag)
+        id: check
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
+        run: bash .github/scripts/xuanshu-sync.sh check "$IMAGE:${{ steps.upstream.outputs.tag }}-xuan-shu-${{ steps.pset.outputs.pset }}"
+
+      - name: Already built — keep floating tags on this build
+        if: steps.check.outputs.already == 'true'
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
+        run: bash .github/scripts/xuanshu-sync.sh repoint "${{ steps.upstream.outputs.tag }}" "${{ steps.pset.outputs.pset }}"
+
+      - name: Sync upstream code (runner-local only)
+        if: steps.check.outputs.already == 'false'
+        run: bash .github/scripts/xuanshu-sync.sh sync "${{ steps.upstream.outputs.tag }}"
+
+      - name: Apply ALL patches in order
+        if: steps.check.outputs.already == 'false'
+        run: bash .github/scripts/xuanshu-sync.sh apply
+
+      - name: Verify every patch is in the tree
+        if: steps.check.outputs.already == 'false'
+        run: bash .github/scripts/xuanshu-sync.sh verify
+
+      - name: Commit patched tree (runner-local, for image label)
+        id: rev
+        if: steps.check.outputs.already == 'false'
+        run: bash .github/scripts/xuanshu-sync.sh commit "${{ steps.upstream.outputs.tag }}" "${{ steps.pset.outputs.pset }}"
+
+      - name: Build image (load locally, no push yet)
         if: steps.check.outputs.already == 'false'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/freellmapi:${{ steps.upstream.outputs.tag }}-xuan-shu
-            ghcr.io/${{ github.repository_owner }}/freellmapi:latest-xuan-shu
+          load: true
+          push: false
+          tags: freellmapi-ci:test
+          labels: |
+            org.opencontainers.image.version=${{ steps.upstream.outputs.tag }}-xuan-shu-${{ steps.pset.outputs.pset }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.revision }}
+            xuan-shu.upstream-tag=${{ steps.upstream.outputs.tag }}
+            xuan-shu.patch-set=${{ steps.pset.outputs.pset }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Tag and push
+      - name: Smoke test (container starts, /api/ping OK)
         if: steps.check.outputs.already == 'false'
         run: |
-          git tag "${{ steps.upstream.outputs.tag }}-xuan-shu"
-          git push origin "${{ steps.upstream.outputs.tag }}-xuan-shu"
+          docker run -d --name smoke -e ENCRYPTION_KEY="$(openssl rand -hex 32)" -e PORT=3001 \
+            -e CATALOG_SYNC_DISABLED=1 -p 127.0.0.1:3001:3001 freellmapi-ci:test
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3001/api/ping; then docker rm -f smoke; exit 0; fi
+            sleep 2
+          done
+          docker logs smoke 2>&1 | tail -50
+          docker rm -f smoke
+          exit 1
+
+      - name: Push (floating tags first, immutable tag last)
+        if: steps.check.outputs.already == 'false'
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
+        run: bash .github/scripts/xuanshu-sync.sh push freellmapi-ci:test "${{ steps.upstream.outputs.tag }}" "${{ steps.pset.outputs.pset }}"
