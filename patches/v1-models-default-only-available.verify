@@ -1,0 +1,7 @@
+# v1-models-default-only-available.patch 的校验串（工作流 verify 步用）
+# 每行一个固定字符串（不是正则），必须能在该补丁改动的文件里找到；# 开头为注释，空行忽略。
+# 只写本补丁自己引入的代码，不写模型名。
+const onlyAvailable = !(q === '0' || q === 'false' || q === 'no');
+function loadStableWhitelist()
+/app/server/data/stable-models.json
+whitelist.has(m.id)
