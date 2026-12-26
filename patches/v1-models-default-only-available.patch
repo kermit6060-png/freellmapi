@@ -1,15 +1,15 @@
 diff --git a/server/src/routes/proxy.ts b/server/src/routes/proxy.ts
-index 59d2c4b..c98e844 100644
+index 04f7089..c354fd1 100644
 --- a/server/src/routes/proxy.ts
 +++ b/server/src/routes/proxy.ts
 @@ -1,5 +1,6 @@
  import { listSpecialists, serveSpecialist } from '../services/specialist-text.js';
  import crypto from 'crypto';
 +import { readFileSync, existsSync } from 'node:fs';
+ import { resolveRequestId } from '../lib/client-context.js';
  import { Router } from 'express';
  import type { Request, Response } from 'express';
- import { z } from 'zod';
-@@ -355,17 +356,16 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
+@@ -357,17 +358,16 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
  proxyRouter.get('/models', (req: Request, res: Response) => {
    if (!requireInferenceAuth(req, res)) return;
  
@@ -36,7 +36,7 @@ index 59d2c4b..c98e844 100644
    const esValues: Record<string, NormalizedModel['executionStatus']> = {
      ready: 'ready', needskey: 'needsKey', exhausted: 'exhausted',
    };
-@@ -440,13 +440,31 @@ proxyRouter.get(['/models/:id', '/models/*rest'], (req: Request, res: Response)
+@@ -513,6 +513,18 @@ function lookupCatalogEntry(
  // chain has such a model. The Claude-family aliases keep their usual rule
  // (listed while any model has a key): Claude Desktop's gateway test and
  // model discovery read this list and must not lose them to a cooldown.
@@ -55,11 +55,12 @@ index 59d2c4b..c98e844 100644
  function buildCatalogEntries(filters: {
    onlyAvailable?: boolean;
    executionStatus?: NormalizedModel['executionStatus'];
-   readyOnly?: boolean;
- } = {}): Array<Record<string, unknown>> {
-   const { models: allListed, autoContextWindow } = buildModelListing();
--  const listed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
-+  const availableListed = filters.onlyAvailable ? allListed.filter(m => m.available === 1) : allListed;
+@@ -526,7 +538,13 @@ function buildCatalogEntries(filters: {
+   const combinedBase = filters.providerQualified
+     ? [...allListed, ...qualifiedPool.filter(m => !listedIdsBase.has(m.id))]
+     : allListed;
+-  const listed = filters.onlyAvailable ? combinedBase.filter(m => m.available === 1) : combinedBase;
++  const availableListed = filters.onlyAvailable ? combinedBase.filter(m => m.available === 1) : combinedBase;
 +  // XUAN-SHU v4: dynamic whitelist — only models verified stable by the
 +  // cron tester (file /app/server/data/stable-models.json, format
 +  // {"updated_at": "...", "models": ["auto", ...]}) are served.
