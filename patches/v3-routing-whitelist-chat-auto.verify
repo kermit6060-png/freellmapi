@@ -1,0 +1,7 @@
+# v3-routing-whitelist-chat-auto.patch 的校验串（xuanshu-sync.sh verify 步用，每行一个固定字符串）
+SELF-FORK CHANGE (xuan-shu v3
+export function filterChainByStableWhitelist
+export function isModelDbIdWhitelisted
+filterChainByStableWhitelist(rawChain.filter(e => e.enabled))
+if (pinnedRow && isModelDbIdWhitelisted(pinnedRow.model_db_id))
+export const STABLE_WHITELIST_PATH = '/app/server/data/stable-models.json';

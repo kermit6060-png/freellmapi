@@ -1,0 +1,244 @@
+diff --git a/server/src/services/router.ts b/server/src/services/router.ts
+index a1f6dfd..790ab3f 100644
+--- a/server/src/services/router.ts
++++ b/server/src/services/router.ts
+@@ -50,6 +50,8 @@ import { modelStatsKey, endpointScopeForBaseUrl } from '../lib/endpoint-scope.js
+ import { isToolBenched } from '../lib/tool-capability.js';
+ import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
+ import { getKeyQuotaHeadroom, inferQuotaPoolKey } from './provider-quota.js';
++// SELF-FORK CHANGE (xuan-shu v3): whitelist also gates chat/auto routing.
++import { filterChainByStableWhitelist, isModelDbIdWhitelisted } from './stable-whitelist.js';
+ import type { BaseProvider } from '../providers/base.js';
+ import type { Platform } from '@freellmapi/shared/types.js';
+ import { effectiveGoogleTarget } from '../lib/google-aliases.js';
+@@ -2584,7 +2586,10 @@ function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredMode
+       : effectiveRoutingStrategy());
+   if (strategy !== 'priority') refreshStatsCache(db);
+ 
+-  const chain = rawChain.filter(e => e.enabled);
++  // SELF-FORK CHANGE (xuan-shu v3): only whitelisted models are routable
++  // (auto, auto:<chain>, global sorts, unified groups, sticky). No-op when the
++  // whitelist is off/missing (fail-open, same as v1's /v1/models).
++  const chain = filterChainByStableWhitelist(rawChain.filter(e => e.enabled));
+ 
+   const sortedChain = orderChain(chain, strategy, true, task);
+ 
+@@ -2668,7 +2673,9 @@ function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredMode
+       // nothing is left). Same rule as every other selector (#2142). A user
+       // tombstone still pins: that deletion is dashboard-managed, and the user
+       // asking by name is newer intent than their own earlier delete.
+-      if (pinnedRow) {
++      // SELF-FORK CHANGE (xuan-shu v3): a pin / sticky id outside the
++      // whitelist is not injected; the request walks the whitelisted chain.
++      if (pinnedRow && isModelDbIdWhitelisted(pinnedRow.model_db_id)) {
+         sortedChain.unshift(pinnedRow);
+       }
+     }
+diff --git a/server/src/services/stable-whitelist-core.ts b/server/src/services/stable-whitelist-core.ts
+new file mode 100644
+index 0000000..8766a20
+--- /dev/null
++++ b/server/src/services/stable-whitelist-core.ts
+@@ -0,0 +1,130 @@
++// SELF-FORK CHANGE (xuan-shu v3, 2026-12-27): pure logic for applying the
++// dynamic whitelist (stable-models.json) to chat/auto ROUTING, not just to the
++// GET /v1/models listing (v1 patch). No model or provider name is hard-coded:
++// every id comes from the whitelist file and the models table.
++//
++// Kept free of app imports (only node:fs) so it can be unit-tested on its own;
++// stable-whitelist.ts wires it to the DB and to router.ts.
++import { readFileSync, statSync } from 'node:fs';
++
++/** Same file the v1 patch reads for /v1/models. */
++export const STABLE_WHITELIST_PATH = '/app/server/data/stable-models.json';
++
++export type WhitelistFile =
++  | { state: 'ok'; ids: Set<string>; mtimeMs: number; size: number }
++  | { state: 'missing' | 'invalid' | 'empty'; mtimeMs: number | null; size: number | null };
++
++/**
++ * Read the whitelist with EXACTLY the v1 semantics: missing file, unparsable
++ * JSON, `models` not an array, or an empty array are all "no whitelist".
++ */
++export function readWhitelistFile(path: string): WhitelistFile {
++  let mtimeMs: number | null = null;
++  let size: number | null = null;
++  try {
++    const st = statSync(path);
++    mtimeMs = st.mtimeMs;
++    size = st.size;
++  } catch {
++    return { state: 'missing', mtimeMs: null, size: null };
++  }
++  try {
++    const data = JSON.parse(readFileSync(path, 'utf-8'));
++    if (!data || !Array.isArray(data.models)) return { state: 'invalid', mtimeMs, size };
++    if (data.models.length === 0) return { state: 'empty', mtimeMs, size };
++    return { state: 'ok', ids: new Set((data.models as unknown[]).map(String)), mtimeMs: mtimeMs!, size: size! };
++  } catch {
++    return { state: 'invalid', mtimeMs, size };
++  }
++}
++
++/** FREELLMAPI_WHITELIST_ROUTING: on (default) | off. */
++export function routingEnabled(env: Record<string, string | undefined> = process.env): boolean {
++  const v = (env.FREELLMAPI_WHITELIST_ROUTING ?? '').trim().toLowerCase();
++  return !(v === '0' || v === 'off' || v === 'false' || v === 'no');
++}
++
++export type OnMissing = 'open' | 'last-good' | 'closed';
++
++/**
++ * FREELLMAPI_WHITELIST_ON_MISSING — what routing does when the file is
++ * missing / invalid / empty:
++ *   open      (default) route over every enabled model = same fail-open as v1's /v1/models
++ *   last-good use the last whitelist this process read successfully; none yet → open
++ *   closed    use the last good one; none yet → route NOTHING (every request fails)
++ */
++export function onMissingMode(env: Record<string, string | undefined> = process.env): OnMissing {
++  const v = (env.FREELLMAPI_WHITELIST_ON_MISSING ?? '').trim().toLowerCase();
++  if (v === 'last-good' || v === 'lastgood' || v === 'last_good') return 'last-good';
++  if (v === 'closed' || v === 'fail-closed') return 'closed';
++  return 'open';
++}
++
++export interface Policy {
++  /** false = do not filter routing at all. */
++  enforce: boolean;
++  /** whitelist ids in force when enforce = true (may be empty only in closed mode). */
++  ids: Set<string>;
++  reason: string;
++}
++
++export function resolvePolicy(file: WhitelistFile, lastGood: Set<string> | null, mode: OnMissing, enabled: boolean): Policy {
++  if (!enabled) return { enforce: false, ids: new Set(), reason: 'routing whitelist switched off (FREELLMAPI_WHITELIST_ROUTING=off)' };
++  if (file.state === 'ok') return { enforce: true, ids: file.ids, reason: 'whitelist file ok' };
++  if (mode === 'open') return { enforce: false, ids: new Set(), reason: `whitelist ${file.state} → fail-open (v1 semantics)` };
++  if (lastGood && lastGood.size > 0) return { enforce: true, ids: lastGood, reason: `whitelist ${file.state} → last good copy (${mode})` };
++  if (mode === 'closed') return { enforce: true, ids: new Set(), reason: `whitelist ${file.state}, no good copy yet → fail-closed` };
++  return { enforce: false, ids: new Set(), reason: `whitelist ${file.state}, no good copy yet → fail-open (last-good)` };
++}
++
++export interface ModelRowLite { id: number; model_id: string }
++export interface GroupLite { canonicalId: string; members: Array<{ model_db_id: number }> }
++
++/**
++ * models.id values the whitelist allows. A whitelist id matches
++ *   - every models row whose model_id equals it (unify off: catalog id = model_id), and
++ *   - every member of a unified group whose canonicalId equals it (unify on).
++ * Entries such as `auto`, `fusion`, `auto:<chain>` or Claude aliases match no
++ * row and are simply ignored here (they stay governed by v1 for the listing).
++ */
++export function allowedDbIds(ids: Set<string>, rows: ModelRowLite[], groups: GroupLite[]): Set<number> {
++  const out = new Set<number>();
++  for (const r of rows) if (ids.has(r.model_id)) out.add(r.id);
++  for (const g of groups) {
++    if (!ids.has(g.canonicalId)) continue;
++    for (const m of g.members) out.add(m.model_db_id);
++  }
++  return out;
++}
++
++export interface Decision {
++  /** null = no filtering. */
++  allowed: Set<number> | null;
++  reason: string;
++}
++
++/**
++ * Turn a policy into the set routing may use. Guard: a NON-empty whitelist that
++ * matches zero model rows is a naming mismatch (e.g. file written for another
++ * catalog shape), not a policy, so outside `closed` mode it falls open with a
++ * warning instead of failing every request.
++ */
++export function decide(policy: Policy, rows: ModelRowLite[], groups: GroupLite[], mode: OnMissing): Decision {
++  if (!policy.enforce) return { allowed: null, reason: policy.reason };
++  const allowed = allowedDbIds(policy.ids, rows, groups);
++  if (allowed.size === 0 && policy.ids.size > 0 && mode !== 'closed') {
++    return { allowed: null, reason: `${policy.reason}; but it matches 0 model rows → treated as mismatch, fail-open` };
++  }
++  return { allowed, reason: `${policy.reason}; ${allowed.size} model row(s) allowed` };
++}
++
++/** Filter any chain-like rows by the decision (keeps order). */
++export function filterRows<T extends { model_db_id: number }>(rows: T[], d: Decision): T[] {
++  if (!d.allowed) return rows;
++  const allowed = d.allowed;
++  return rows.filter(r => allowed.has(r.model_db_id));
++}
++
++export function isAllowed(modelDbId: number, d: Decision): boolean {
++  return !d.allowed || d.allowed.has(modelDbId);
++}
+diff --git a/server/src/services/stable-whitelist.ts b/server/src/services/stable-whitelist.ts
+new file mode 100644
+index 0000000..05f98db
+--- /dev/null
++++ b/server/src/services/stable-whitelist.ts
+@@ -0,0 +1,66 @@
++// SELF-FORK CHANGE (xuan-shu v3, 2026-12-27): apply the dynamic whitelist to
++// chat / auto ROUTING (walkChain in router.ts). The v1 patch only filters the
++// GET /v1/models listing (buildCatalogEntries); without this, `auto`, every
++// `auto:<chain>`, sticky sessions and pinned ids could still route to models
++// that the whitelist dropped.
++//
++// Env (read on every refresh, so a container restart is enough to change it):
++//   FREELLMAPI_WHITELIST_ROUTING   on (default) | off   — off = upstream behaviour (listing-only whitelist)
++//   FREELLMAPI_WHITELIST_ON_MISSING open (default) | last-good | closed — see stable-whitelist-core.ts
++import { getDb } from '../db/index.js';
++import { isUnifyEnabled, getModelGroups } from './model-groups.js';
++import {
++  STABLE_WHITELIST_PATH, readWhitelistFile, routingEnabled, onMissingMode, resolvePolicy, decide,
++  filterRows, isAllowed, type Decision, type ModelRowLite, type GroupLite,
++} from './stable-whitelist-core.js';
++
++const REFRESH_MS = 2_000;
++let cached: { at: number; key: string; decision: Decision } | null = null;
++let lastGood: Set<string> | null = null;
++let lastReason = '';
++
++function currentDecision(): Decision {
++  const now = Date.now();
++  if (cached && now - cached.at < REFRESH_MS) return cached.decision;
++  const file = readWhitelistFile(STABLE_WHITELIST_PATH);
++  if (file.state === 'ok') lastGood = file.ids;
++  const mode = onMissingMode();
++  const policy = resolvePolicy(file, lastGood, mode, routingEnabled());
++  let rows: ModelRowLite[] = [];
++  let groups: GroupLite[] = [];
++  if (policy.enforce) {
++    try {
++      rows = getDb().prepare('SELECT id, model_id FROM models').all() as ModelRowLite[];
++      groups = isUnifyEnabled() ? (getModelGroups() as unknown as GroupLite[]) : [];
++    } catch (e) {
++      // Never let the whitelist break routing on a DB hiccup: keep the previous decision.
++      if (cached) return cached.decision;
++      console.warn('[stable-whitelist] could not read models table, routing unfiltered:', (e as Error)?.message);
++      return { allowed: null, reason: 'models table unreadable → unfiltered' };
++    }
++  }
++  const decision = decide(policy, rows, groups, mode);
++  if (decision.reason !== lastReason) {
++    console.warn(`[stable-whitelist] routing: ${decision.reason}`);
++    lastReason = decision.reason;
++  }
++  cached = { at: now, key: `${file.mtimeMs}:${file.size}`, decision };
++  return decision;
++}
++
++/** Chain rows the whitelist allows (order kept). No-op when not enforcing. */
++export function filterChainByStableWhitelist<T extends { model_db_id: number }>(rows: T[]): T[] {
++  return filterRows(rows, currentDecision());
++}
++
++/** Whether a single models.id may be routed to (pins / sticky injection). */
++export function isModelDbIdWhitelisted(modelDbId: number): boolean {
++  return isAllowed(modelDbId, currentDecision());
++}
++
++/** Tests only. */
++export function resetStableWhitelistCacheForTests(): void {
++  cached = null;
++  lastGood = null;
++  lastReason = '';
++}
