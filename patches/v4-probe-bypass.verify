@@ -1,0 +1,9 @@
+# v4-probe-bypass.patch 的校验串（xuanshu-sync.sh verify 步用，每行一个固定字符串）
+SELF-FORK CHANGE (xuan-shu v4
+export const BYPASS_ENV = 'FREELLMAPI_WHITELIST_BYPASS_TOKEN';
+export const BYPASS_HEADER = 'x-whitelist-bypass';
+export function whitelistBypassMiddleware
+app.use(whitelistBypassMiddleware);
+markWhitelistBypassAuthenticated(); // SELF-FORK CHANGE (xuan-shu v4)
+if (whitelistBypassActive()) { noteWhitelistBypassUsed(d.allowed !== null); return rows; }
+if (whitelistBypassActive()) { noteWhitelistBypassUsed(d.allowed !== null); return true; }

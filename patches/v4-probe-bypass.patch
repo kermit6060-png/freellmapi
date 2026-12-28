@@ -1,0 +1,220 @@
+diff --git a/server/src/app.ts b/server/src/app.ts
+index a574a9f..02f08e2 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -52,6 +52,8 @@ import { errorHandler } from './middleware/errorHandler.js';
+ import { collapseDoubledV1Prefix } from './middleware/doubled-v1.js';
+ import { addMissingV1Prefix } from './middleware/missing-v1.js';
+ import { clientContextMiddleware } from './lib/client-context.js';
++// SELF-FORK CHANGE (xuan-shu v4): probe-only whitelist bypass (per-request state).
++import { whitelistBypassMiddleware } from './lib/whitelist-bypass.js';
+ import type { Config } from './lib/config.js';
+ import { loadConfig } from './lib/config.js';
+ import { isAllowedWebsite } from './lib/allowed-origins.js';
+@@ -260,6 +262,9 @@ export function createApp(config?: Config) {
+   // Caller identity (IP + User-Agent) for request analytics, carried in
+   // AsyncLocalStorage so logRequest() can read it from any depth.
+   app.use(clientContextMiddleware);
++  // SELF-FORK CHANGE (xuan-shu v4): reads + strips X-Whitelist-Bypass; off unless
++  // FREELLMAPI_WHITELIST_BYPASS_TOKEN is set. Only affects v3 routing filter.
++  app.use(whitelistBypassMiddleware);
+ 
+   // Ollama emulation owns only its exact fixed /api/* paths. Mount it before
+   // the dashboard session gate because real Ollama clients do not use that
+diff --git a/server/src/lib/system-prompt.ts b/server/src/lib/system-prompt.ts
+index d68b70a..a01f6ea 100644
+--- a/server/src/lib/system-prompt.ts
++++ b/server/src/lib/system-prompt.ts
+@@ -1,6 +1,8 @@
+ import crypto from 'crypto';
+ import type { ChatMessage } from '@freellmapi/shared/types.js';
+ import { getDb, getUnifiedApiKey } from '../db/index.js';
++// SELF-FORK CHANGE (xuan-shu v4): whitelist bypass needs "auth passed".
++import { markWhitelistBypassAuthenticated } from './whitelist-bypass.js';
+ 
+ // Per-client API keys with server-enforced system prompts (#411). A client
+ // profile is a second kind of inference credential: it authenticates ONLY the
+@@ -71,6 +73,7 @@ export function invalidApiKeyMessage(token: string | undefined): string {
+ export function resolveAuth(token: string | undefined): ResolvedAuth | null {
+   if (!token) return null;
+   if (timingSafeStringEqual(token, getUnifiedApiKey())) {
++    markWhitelistBypassAuthenticated(); // SELF-FORK CHANGE (xuan-shu v4)
+     return { kind: 'unified', systemPrompt: null };
+   }
+   if (!token.startsWith(CLIENT_PROFILE_KEY_PREFIX)) return null;
+@@ -81,6 +84,7 @@ export function resolveAuth(token: string | undefined): ResolvedAuth | null {
+   const prompt = row.system_prompt != null && row.system_prompt.trim().length > 0
+     ? row.system_prompt
+     : null;
++  markWhitelistBypassAuthenticated(); // SELF-FORK CHANGE (xuan-shu v4)
+   return { kind: 'profile', profileId: row.id, name: row.name, systemPrompt: prompt };
+ }
+ 
+diff --git a/server/src/lib/whitelist-bypass.ts b/server/src/lib/whitelist-bypass.ts
+new file mode 100644
+index 0000000..c95f258
+--- /dev/null
++++ b/server/src/lib/whitelist-bypass.ts
+@@ -0,0 +1,128 @@
++// SELF-FORK CHANGE (xuan-shu v4, 2026-12-28): probe-only bypass key for the
++// routing whitelist (v3). The FREE whitelist job must name models OUTSIDE the
++// current whitelist to find new good ones; with v3 those pins hit an empty
++// strict chain and answer 400, so the whitelist could only shrink.
++//
++// A request skips the v3 routing filter (chain filter + pin gate) only when ALL hold:
++//   1. FREELLMAPI_WHITELIST_BYPASS_TOKEN is set (>= 32 chars; empty/unset = feature off, the default);
++//   2. it carries header `X-Whitelist-Bypass: <same token>` (constant-time compare);
++//   3. it passed the normal inference API-key auth (resolveAuth returned a credential).
++// GET /v1/models (v1 listing) is NOT affected. The token is never logged; the
++// header is removed from the request as soon as it is read.
++//
++// Only node built-ins + type-only express import, so it can be unit-tested alone.
++import { AsyncLocalStorage } from 'node:async_hooks';
++import { createHash, timingSafeEqual } from 'node:crypto';
++import type { NextFunction, Request, Response } from 'express';
++
++export const BYPASS_ENV = 'FREELLMAPI_WHITELIST_BYPASS_TOKEN';
++export const BYPASS_HEADER = 'x-whitelist-bypass';
++export const BYPASS_MIN_TOKEN_LEN = 32;
++
++export type BypassConfig =
++  | { enabled: true; token: string }
++  | { enabled: false; reason: 'unset' | 'too-short' };
++
++/** Read the configured token (per call, so a container restart with a new env is enough). */
++export function bypassConfig(env: Record<string, string | undefined> = process.env): BypassConfig {
++  const token = (env[BYPASS_ENV] ?? '').trim();
++  if (!token) return { enabled: false, reason: 'unset' };
++  if (token.length < BYPASS_MIN_TOKEN_LEN) return { enabled: false, reason: 'too-short' };
++  return { enabled: true, token };
++}
++
++/** Constant-time: both sides hashed to 32 bytes first, so length does not leak either. */
++export function bypassTokenMatches(presented: string, configured: string): boolean {
++  const a = createHash('sha256').update(presented, 'utf8').digest();
++  const b = createHash('sha256').update(configured, 'utf8').digest();
++  return timingSafeEqual(a, b) && presented.length > 0;
++}
++
++interface BypassState {
++  /** header present and equal to the configured token */
++  headerOk: boolean;
++  /** normal inference auth succeeded for this request */
++  authed: boolean;
++  /** hit already logged for this request */
++  logged: boolean;
++}
++
++const storage = new AsyncLocalStorage<BypassState>();
++
++let hits = 0;
++let rejected = 0;
++let lastRejectLogAt = 0;
++let warnedShort = false;
++const REJECT_LOG_EVERY_MS = 60_000;
++
++function firstHeader(v: string | string[] | undefined): string | undefined {
++  return Array.isArray(v) ? v[0] : v;
++}
++
++function noteRejected(reason: 'mismatch' | 'disabled' | 'too-short-token'): void {
++  rejected++;
++  const now = Date.now();
++  if (now - lastRejectLogAt >= REJECT_LOG_EVERY_MS) {
++    lastRejectLogAt = now;
++    console.warn(`[stable-whitelist] bypass header ignored (reason=${reason}, rejected_total=${rejected})`);
++  }
++}
++
++/**
++ * App-level middleware (mounted right after clientContextMiddleware): gives every
++ * request its own bypass state, checks the header, then deletes it.
++ */
++export function whitelistBypassMiddleware(req: Request, _res: Response, next: NextFunction): void {
++  const raw = firstHeader(req.headers[BYPASS_HEADER]);
++  let headerOk = false;
++  if (raw !== undefined) {
++    delete req.headers[BYPASS_HEADER];
++    const cfg = bypassConfig();
++    if (!cfg.enabled) {
++      if (cfg.reason === 'too-short' && !warnedShort) {
++        warnedShort = true;
++        console.warn(`[stable-whitelist] ${BYPASS_ENV} is shorter than ${BYPASS_MIN_TOKEN_LEN} chars; bypass stays OFF`);
++      }
++      noteRejected(cfg.reason === 'too-short' ? 'too-short-token' : 'disabled');
++    } else if (bypassTokenMatches(String(raw).trim(), cfg.token)) {
++      headerOk = true;
++    } else {
++      noteRejected('mismatch');
++    }
++  }
++  storage.run({ headerOk, authed: false, logged: false }, next);
++}
++
++/** Called by resolveAuth when a request's inference credential is accepted. */
++export function markWhitelistBypassAuthenticated(): void {
++  const s = storage.getStore();
++  if (s) s.authed = true;
++}
++
++/** True only for an authenticated request carrying the right bypass token. */
++export function whitelistBypassActive(): boolean {
++  const s = storage.getStore();
++  if (!s || !s.headerOk || !s.authed) return false;
++  // Re-check the switch: turning the env off (restart) must win even mid-flight.
++  return bypassConfig().enabled;
++}
++
++/** One counter line per bypassing request (never the token). */
++export function noteWhitelistBypassUsed(whitelistEnforcing: boolean): void {
++  const s = storage.getStore();
++  if (!s || s.logged) return;
++  s.logged = true;
++  hits++;
++  console.log(`[stable-whitelist] bypass used: routing whitelist skipped for this request (enforcing=${whitelistEnforcing ? 'yes' : 'no'}, bypass_total=${hits})`);
++}
++
++/** Tests only. */
++export function runWithBypassStateForTests<T>(state: { headerOk: boolean; authed: boolean }, fn: () => T): T {
++  return storage.run({ ...state, logged: false }, fn);
++}
++export function bypassCountersForTests(): { hits: number; rejected: number } {
++  return { hits, rejected };
++}
++export function resetBypassCountersForTests(): void {
++  hits = 0; rejected = 0; lastRejectLogAt = 0; warnedShort = false;
++}
+diff --git a/server/src/services/stable-whitelist.ts b/server/src/services/stable-whitelist.ts
+index 05f98db..ff6a7ad 100644
+--- a/server/src/services/stable-whitelist.ts
++++ b/server/src/services/stable-whitelist.ts
+@@ -13,6 +13,8 @@ import {
+   STABLE_WHITELIST_PATH, readWhitelistFile, routingEnabled, onMissingMode, resolvePolicy, decide,
+   filterRows, isAllowed, type Decision, type ModelRowLite, type GroupLite,
+ } from './stable-whitelist-core.js';
++// SELF-FORK CHANGE (xuan-shu v4): probe-only bypass (see lib/whitelist-bypass.ts).
++import { whitelistBypassActive, noteWhitelistBypassUsed } from '../lib/whitelist-bypass.js';
+ 
+ const REFRESH_MS = 2_000;
+ let cached: { at: number; key: string; decision: Decision } | null = null;
+@@ -50,12 +52,18 @@ function currentDecision(): Decision {
+ 
+ /** Chain rows the whitelist allows (order kept). No-op when not enforcing. */
+ export function filterChainByStableWhitelist<T extends { model_db_id: number }>(rows: T[]): T[] {
+-  return filterRows(rows, currentDecision());
++  const d = currentDecision();
++  // SELF-FORK CHANGE (xuan-shu v4): authenticated request with the bypass token → unfiltered.
++  if (whitelistBypassActive()) { noteWhitelistBypassUsed(d.allowed !== null); return rows; }
++  return filterRows(rows, d);
+ }
+ 
+ /** Whether a single models.id may be routed to (pins / sticky injection). */
+ export function isModelDbIdWhitelisted(modelDbId: number): boolean {
+-  return isAllowed(modelDbId, currentDecision());
++  const d = currentDecision();
++  // SELF-FORK CHANGE (xuan-shu v4): bypass also lets a named/sticky id be injected.
++  if (whitelistBypassActive()) { noteWhitelistBypassUsed(d.allowed !== null); return true; }
++  return isAllowed(modelDbId, d);
+ }
+ 
+ /** Tests only. */
