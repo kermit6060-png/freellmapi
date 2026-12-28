@@ -1,4 +1,5 @@
 # v3-routing-whitelist-chat-auto.patch 的校验串（xuanshu-sync.sh verify 步用，每行一个固定字符串）
+# 2026-12-28 重做到上游 v0.16.88（路由分层 #2561 之后），校验串不变
 SELF-FORK CHANGE (xuan-shu v3
 export function filterChainByStableWhitelist
 export function isModelDbIdWhitelisted

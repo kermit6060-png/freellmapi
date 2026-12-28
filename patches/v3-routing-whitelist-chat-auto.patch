@@ -1,5 +1,5 @@
 diff --git a/server/src/services/router.ts b/server/src/services/router.ts
-index a1f6dfd..790ab3f 100644
+index 20ca0601..2b4340fa 100644
 --- a/server/src/services/router.ts
 +++ b/server/src/services/router.ts
 @@ -50,6 +50,8 @@ import { modelStatsKey, endpointScopeForBaseUrl } from '../lib/endpoint-scope.js
@@ -11,7 +11,7 @@ index a1f6dfd..790ab3f 100644
  import type { BaseProvider } from '../providers/base.js';
  import type { Platform } from '@freellmapi/shared/types.js';
  import { effectiveGoogleTarget } from '../lib/google-aliases.js';
-@@ -2584,7 +2586,10 @@ function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredMode
+@@ -2607,7 +2609,10 @@ function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredMode
        : effectiveRoutingStrategy());
    if (strategy !== 'priority') refreshStatsCache(db);
  
@@ -23,7 +23,7 @@ index a1f6dfd..790ab3f 100644
  
    const sortedChain = orderChain(chain, strategy, true, task);
  
-@@ -2668,7 +2673,9 @@ function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredMode
+@@ -2691,7 +2696,9 @@ function walkChain(estimatedTokens = 1000, skipKeys?: Set<string>, preferredMode
        // nothing is left). Same rule as every other selector (#2142). A user
        // tombstone still pins: that deletion is dashboard-managed, and the user
        // asking by name is newer intent than their own earlier delete.
@@ -31,12 +31,12 @@ index a1f6dfd..790ab3f 100644
 +      // SELF-FORK CHANGE (xuan-shu v3): a pin / sticky id outside the
 +      // whitelist is not injected; the request walks the whitelisted chain.
 +      if (pinnedRow && isModelDbIdWhitelisted(pinnedRow.model_db_id)) {
+         // Named by the client: ahead of every tier, if the chain has tiers.
+         if (sortedChain.some(e => e.tier_rank != null)) pinnedRow.tier_rank = -1;
          sortedChain.unshift(pinnedRow);
-       }
-     }
 diff --git a/server/src/services/stable-whitelist-core.ts b/server/src/services/stable-whitelist-core.ts
 new file mode 100644
-index 0000000..8766a20
+index 00000000..8766a20a
 --- /dev/null
 +++ b/server/src/services/stable-whitelist-core.ts
 @@ -0,0 +1,130 @@
@@ -172,7 +172,7 @@ index 0000000..8766a20
 +}
 diff --git a/server/src/services/stable-whitelist.ts b/server/src/services/stable-whitelist.ts
 new file mode 100644
-index 0000000..05f98db
+index 00000000..05f98db1
 --- /dev/null
 +++ b/server/src/services/stable-whitelist.ts
 @@ -0,0 +1,66 @@

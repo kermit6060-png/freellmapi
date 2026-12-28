@@ -1,4 +1,5 @@
 # v4-probe-bypass.patch 的校验串（xuanshu-sync.sh verify 步用，每行一个固定字符串）
+# 2026-12-28 已在上游 v0.16.88 + v1 + v3(v0.16.88 版) 上核过，补丁正文与 12-28 v0.16.87 版逐字节相同
 SELF-FORK CHANGE (xuan-shu v4
 export const BYPASS_ENV = 'FREELLMAPI_WHITELIST_BYPASS_TOKEN';
 export const BYPASS_HEADER = 'x-whitelist-bypass';
